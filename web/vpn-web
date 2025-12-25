@@ -1,0 +1,955 @@
+#!/usr/bin/env node
+
+const http = require("http");
+const https = require("https");
+const fs = require("fs");
+const { execSync, exec } = require("child_process");
+const { URL } = require("url");
+const dns = require("dns");
+const net = require("net");
+
+// ============ КОНФИГУРАЦИЯ ============
+
+const PORT = 8080;
+const DATA_DIR = "/opt/etc/xray";
+const SERVERS_FILE = `${DATA_DIR}/servers.json`;
+const SETTINGS_FILE = `${DATA_DIR}/vpn-settings.json`;
+const CONFIG_FILE = `${DATA_DIR}/configs/04_outbounds.json`;
+
+// ============ УТИЛИТЫ ============
+
+function loadJson(file, defaultValue = {}) {
+  try {
+    if (fs.existsSync(file)) {
+      return JSON.parse(fs.readFileSync(file, "utf-8"));
+    }
+  } catch (e) {}
+  return defaultValue;
+}
+
+function saveJson(file, data) {
+  const dir = require("path").dirname(file);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  fs.writeFileSync(file, JSON.stringify(data, null, 2));
+}
+
+function getSettings() {
+  return loadJson(SETTINGS_FILE, { subscriptionUrl: "" });
+}
+
+function saveSettings(settings) {
+  saveJson(SETTINGS_FILE, settings);
+}
+
+function getServers() {
+  return loadJson(SERVERS_FILE, []);
+}
+
+function saveServers(servers) {
+  saveJson(SERVERS_FILE, servers);
+}
+
+// ============ ПАРСИНГ VLESS URL ============
+
+function parseVlessUrl(url) {
+  try {
+    const match = url.match(/^vless:\/\/([^@]+)@([^:]+):(\d+)\?(.+)#(.+)$/);
+    if (!match) return null;
+
+    const [, uuid, host, port, paramsStr, name] = match;
+    const params = new URLSearchParams(paramsStr);
+
+    const server = {
+      name: decodeURIComponent(name),
+      address: host,
+      port: parseInt(port),
+      uuid: uuid,
+      security: params.get("security") || "tls",
+      type: params.get("type") || "tcp",
+      alpn: params.get("alpn") || "",
+      extra: params.get("security") === "reality",
+    };
+
+    if (server.security === "reality") {
+      server.sni = params.get("sni") || "";
+      server.pbk = params.get("pbk") || "";
+      server.sid = params.get("sid") || "";
+      server.flow = params.get("flow") || "";
+      server.fp = params.get("fp") || "chrome";
+    }
+
+    return server;
+  } catch (e) {
+    return null;
+  }
+}
+
+// ============ ЗАГРУЗКА СЕРВЕРОВ ============
+
+function fetchServersFromUrl(subscriptionUrl) {
+  return new Promise((resolve, reject) => {
+    const protocol = subscriptionUrl.startsWith("https") ? https : http;
+
+    protocol
+      .get(subscriptionUrl, (res) => {
+        let data = "";
+        res.on("data", (chunk) => (data += chunk));
+        res.on("end", () => {
+          try {
+            const decoded = Buffer.from(data, "base64").toString("utf-8");
+            const lines = decoded
+              .split("\n")
+              .filter((line) => line.startsWith("vless://"));
+
+            const servers = lines
+              .map(parseVlessUrl)
+              .filter((s) => s !== null)
+              .map((s, index) => ({ ...s, id: index + 1 }));
+
+            resolve(servers);
+          } catch (e) {
+            reject(new Error("Ошибка парсинга: " + e.message));
+          }
+        });
+      })
+      .on("error", reject);
+  });
+}
+
+// ============ ГЕНЕРАЦИЯ КОНФИГА ============
+
+function generateConfig(server) {
+  const outbound = {
+    tag: "vless-reality",
+    protocol: "vless",
+    settings: {
+      vnext: [
+        {
+          address: server.address,
+          port: server.port,
+          users: [
+            {
+              id: server.uuid,
+              encryption: "none",
+              flow: server.extra ? "xtls-rprx-vision" : "",
+            },
+          ],
+        },
+      ],
+    },
+    streamSettings: {
+      network: server.type || "tcp",
+    },
+  };
+
+  if (!server.extra) {
+    delete outbound.settings.vnext[0].users[0].flow;
+  }
+
+  if (server.extra && server.security === "reality") {
+    outbound.streamSettings.security = "reality";
+    outbound.streamSettings.realitySettings = {
+      fingerprint: server.fp || "chrome",
+      serverName: server.sni,
+      publicKey: server.pbk,
+      shortId: server.sid,
+    };
+  } else {
+    outbound.streamSettings.security = "tls";
+    outbound.streamSettings.tlsSettings = {
+      serverName: server.address,
+      allowInsecure: false,
+    };
+    if (server.alpn) {
+      outbound.streamSettings.tlsSettings.alpn = [server.alpn];
+    }
+  }
+
+  return {
+    outbounds: [
+      outbound,
+      { tag: "direct", protocol: "freedom", settings: {} },
+      {
+        tag: "block",
+        protocol: "blackhole",
+        settings: { response: { type: "http" } },
+      },
+    ],
+  };
+}
+
+// ============ ПИНГ СЕРВЕРА ============
+
+function pingServer(host, port, timeout = 3000) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const socket = new net.Socket();
+
+    socket.setTimeout(timeout);
+
+    socket.on("connect", () => {
+      const latency = Date.now() - start;
+      socket.destroy();
+      resolve({ success: true, latency });
+    });
+
+    socket.on("timeout", () => {
+      socket.destroy();
+      resolve({ success: false, latency: null, error: "timeout" });
+    });
+
+    socket.on("error", (err) => {
+      socket.destroy();
+      resolve({ success: false, latency: null, error: err.message });
+    });
+
+    socket.connect(port, host);
+  });
+}
+
+// ============ ТЕКУЩИЙ СЕРВЕР ============
+
+function getCurrentServer() {
+  try {
+    if (!fs.existsSync(CONFIG_FILE)) return null;
+
+    const config = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"));
+    const outbound = config.outbounds.find((o) => o.tag === "vless-reality");
+
+    if (outbound && outbound.settings.vnext) {
+      const vnext = outbound.settings.vnext[0];
+      const result = {
+        address: vnext.address,
+        port: vnext.port,
+        isReality: !!outbound.streamSettings.realitySettings,
+      };
+
+      // Добавляем SNI и shortId для точного сравнения
+      if (outbound.streamSettings.realitySettings) {
+        result.sni = outbound.streamSettings.realitySettings.serverName;
+        result.shortId = outbound.streamSettings.realitySettings.shortId;
+      }
+
+      return result;
+    }
+  } catch (e) {}
+  return null;
+}
+
+// ============ ПРИМЕНЕНИЕ СЕРВЕРА ============
+
+function applyServer(server) {
+  const config = generateConfig(server);
+  saveJson(CONFIG_FILE, config);
+
+  try {
+    execSync("xkeen -restart", { timeout: 30000 });
+    return { success: true };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+}
+
+// ============ XKeen СТАТУС ============
+
+function getXkeenStatus() {
+  try {
+    const result = execSync("xkeen -status 2>&1", {
+      encoding: "utf-8",
+      timeout: 5000,
+    });
+    const running =
+      result.toLowerCase().includes("running") ||
+      result.toLowerCase().includes("запущен");
+    return { running, output: result };
+  } catch (e) {
+    return { running: false, output: e.message };
+  }
+}
+
+// ============ HTML ИНТЕРФЕЙС ============
+
+const HTML = `<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VPN Switcher - Keenetic</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+      min-height: 100vh;
+      color: #fff;
+      padding: 20px;
+    }
+    
+    .container {
+      max-width: 800px;
+      margin: 0 auto;
+    }
+    
+    h1 {
+      text-align: center;
+      margin-bottom: 10px;
+      font-size: 1.8em;
+    }
+    
+    .subtitle {
+      text-align: center;
+      color: #888;
+      margin-bottom: 30px;
+    }
+    
+    .card {
+      background: rgba(255,255,255,0.05);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 20px;
+      border: 1px solid rgba(255,255,255,0.1);
+    }
+    
+    .card h2 {
+      font-size: 1.1em;
+      margin-bottom: 15px;
+      color: #4fc3f7;
+    }
+    
+    .status-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    
+    .status-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    
+    .status-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #f44336;
+    }
+    
+    .status-dot.online { background: #4caf50; }
+    
+    .input-group {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    
+    input[type="text"], input[type="url"] {
+      flex: 1;
+      padding: 12px 15px;
+      border: 1px solid rgba(255,255,255,0.2);
+      border-radius: 8px;
+      background: rgba(0,0,0,0.3);
+      color: #fff;
+      font-size: 14px;
+    }
+    
+    input:focus {
+      outline: none;
+      border-color: #4fc3f7;
+    }
+    
+    button {
+      padding: 12px 24px;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 500;
+      transition: all 0.2s;
+    }
+    
+    button:hover { transform: translateY(-1px); }
+    button:active { transform: translateY(0); }
+    
+    .btn-primary {
+      background: linear-gradient(135deg, #4fc3f7, #2196f3);
+      color: #fff;
+    }
+    
+    .btn-success {
+      background: linear-gradient(135deg, #66bb6a, #43a047);
+      color: #fff;
+    }
+    
+    .btn-secondary {
+      background: rgba(255,255,255,0.1);
+      color: #fff;
+    }
+    
+    .btn-small {
+      padding: 6px 12px;
+      font-size: 12px;
+    }
+    
+    .search-box {
+      margin-bottom: 15px;
+    }
+    
+    .search-box input {
+      width: 100%;
+    }
+    
+    .server-list {
+      max-height: 400px;
+      overflow-y: auto;
+    }
+    
+    .server-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 15px;
+      background: rgba(0,0,0,0.2);
+      border-radius: 8px;
+      margin-bottom: 8px;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    
+    .server-item:hover {
+      background: rgba(79, 195, 247, 0.2);
+    }
+    
+    .server-item.active {
+      background: rgba(76, 175, 80, 0.3);
+      border: 1px solid #4caf50;
+    }
+    
+    .server-info {
+      flex: 1;
+    }
+    
+    .server-name {
+      font-weight: 500;
+      margin-bottom: 4px;
+    }
+    
+    .server-address {
+      font-size: 12px;
+      color: #888;
+    }
+    
+    .server-badges {
+      display: flex;
+      gap: 5px;
+      margin-left: 10px;
+    }
+    
+    .badge {
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 500;
+    }
+    
+    .badge-extra {
+      background: linear-gradient(135deg, #ffd700, #ffab00);
+      color: #000;
+    }
+    
+    .badge-tls {
+      background: rgba(255,255,255,0.2);
+      color: #fff;
+    }
+    
+    .ping {
+      font-size: 12px;
+      padding: 4px 8px;
+      border-radius: 4px;
+      min-width: 60px;
+      text-align: center;
+    }
+    
+    .ping.good { background: rgba(76, 175, 80, 0.3); color: #81c784; }
+    .ping.medium { background: rgba(255, 193, 7, 0.3); color: #ffd54f; }
+    .ping.bad { background: rgba(244, 67, 54, 0.3); color: #e57373; }
+    .ping.unknown { background: rgba(255,255,255,0.1); color: #888; }
+    
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 15px;
+    }
+    
+    .loading {
+      text-align: center;
+      padding: 40px;
+      color: #888;
+    }
+    
+    .spinner {
+      width: 30px;
+      height: 30px;
+      border: 3px solid rgba(255,255,255,0.1);
+      border-top-color: #4fc3f7;
+      border-radius: 50%;
+      animation: spin 1s linear infinite;
+      margin: 0 auto 15px;
+    }
+    
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    
+    .message {
+      padding: 12px 15px;
+      border-radius: 8px;
+      margin-bottom: 15px;
+      display: none;
+    }
+    
+    .message.success {
+      background: rgba(76, 175, 80, 0.2);
+      border: 1px solid #4caf50;
+      color: #81c784;
+      display: block;
+    }
+    
+    .message.error {
+      background: rgba(244, 67, 54, 0.2);
+      border: 1px solid #f44336;
+      color: #e57373;
+      display: block;
+    }
+    
+    .empty-state {
+      text-align: center;
+      padding: 40px;
+      color: #666;
+    }
+    
+    @media (max-width: 600px) {
+      .input-group { flex-direction: column; }
+      .status-bar { flex-direction: column; align-items: flex-start; }
+      .server-item { flex-direction: column; align-items: flex-start; gap: 10px; }
+      .server-badges { margin-left: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>🌍 VPN Switcher</h1>
+    <p class="subtitle">Keenetic + XKeen</p>
+    
+    <div id="message" class="message"></div>
+    
+    <!-- Статус -->
+    <div class="card">
+      <h2>📊 Статус</h2>
+      <div class="status-bar">
+        <div class="status-item">
+          <div id="statusDot" class="status-dot"></div>
+          <span id="statusText">Проверка...</span>
+        </div>
+        <div class="status-item">
+          <span id="currentServer">—</span>
+        </div>
+        <button class="btn-secondary btn-small" onclick="refreshStatus()">Обновить</button>
+      </div>
+    </div>
+    
+    <!-- Настройки подписки -->
+    <div class="card">
+      <h2>⚙️ Подписка</h2>
+      <div class="input-group">
+        <input type="url" id="subscriptionUrl" placeholder="https://xxx.withblancvpn.online/s/xxx">
+        <button class="btn-primary" onclick="saveSubscription()">Сохранить</button>
+      </div>
+      <div class="actions">
+        <button class="btn-success" onclick="fetchServers()">📥 Загрузить серверы</button>
+        <button class="btn-secondary" onclick="pingAllServers()">📡 Пинг всех</button>
+      </div>
+    </div>
+    
+    <!-- Список серверов -->
+    <div class="card">
+      <h2>🖥️ Серверы (<span id="serverCount">0</span>)</h2>
+      <div class="search-box">
+        <input type="text" id="searchInput" placeholder="Поиск по названию или стране..." oninput="filterServers()">
+      </div>
+      <div id="serverList" class="server-list">
+        <div class="empty-state">Нет серверов. Загрузите из подписки.</div>
+      </div>
+    </div>
+  </div>
+  
+  <script>
+    let servers = [];
+    let pings = {};
+    let currentAddress = null;
+    let currentSni = null;
+    let currentShortId = null;
+    
+    // Инициализация
+    async function init() {
+      await loadSettings();
+      await loadServers();
+      await refreshStatus();
+    }
+    
+    // Загрузка настроек
+    async function loadSettings() {
+      try {
+        const res = await fetch('/api/settings');
+        const data = await res.json();
+        document.getElementById('subscriptionUrl').value = data.subscriptionUrl || '';
+      } catch (e) {}
+    }
+    
+    // Сохранение подписки
+    async function saveSubscription() {
+      const url = document.getElementById('subscriptionUrl').value.trim();
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ subscriptionUrl: url })
+        });
+        if (res.ok) {
+          showMessage('Подписка сохранена', 'success');
+        }
+      } catch (e) {
+        showMessage('Ошибка сохранения', 'error');
+      }
+    }
+    
+    // Загрузка серверов
+    async function loadServers() {
+      try {
+        const res = await fetch('/api/servers');
+        servers = await res.json();
+        renderServers();
+      } catch (e) {}
+    }
+    
+    // Загрузка серверов из подписки
+    async function fetchServers() {
+      const url = document.getElementById('subscriptionUrl').value.trim();
+      if (!url) {
+        showMessage('Введите URL подписки', 'error');
+        return;
+      }
+      
+      showLoading(true);
+      try {
+        const res = await fetch('/api/fetch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url })
+        });
+        const data = await res.json();
+        
+        if (data.success) {
+          servers = data.servers;
+          pings = {};
+          renderServers();
+          showMessage(\`Загружено \${servers.length} серверов\`, 'success');
+        } else {
+          showMessage(data.error || 'Ошибка загрузки', 'error');
+        }
+      } catch (e) {
+        showMessage('Ошибка соединения', 'error');
+      }
+      showLoading(false);
+    }
+    
+    // Отрисовка серверов
+    function renderServers(filter = '') {
+      const list = document.getElementById('serverList');
+      const search = filter.toLowerCase();
+      
+      let filtered = servers;
+      if (search) {
+        filtered = servers.filter(s => 
+          s.name.toLowerCase().includes(search) ||
+          s.address.toLowerCase().includes(search)
+        );
+      }
+      
+      // Сортировка: Extra сначала
+      filtered.sort((a, b) => {
+        if (a.extra && !b.extra) return -1;
+        if (!a.extra && b.extra) return 1;
+        return 0;
+      });
+      
+      document.getElementById('serverCount').textContent = filtered.length;
+      
+      if (filtered.length === 0) {
+        list.innerHTML = '<div class="empty-state">Нет серверов</div>';
+        return;
+      }
+      
+      list.innerHTML = filtered.map(server => {
+        // Для Reality серверов сравниваем по sni и shortId, для TLS — по адресу
+        let isActive = false;
+        if (server.extra && currentSni) {
+          isActive = server.sni === currentSni || server.sid === currentShortId;
+        } else if (!server.extra && currentAddress) {
+          isActive = server.address === currentAddress;
+        }
+        
+        const ping = pings[server.address + ':' + server.port + ':' + (server.sni || '')];
+        let pingHtml = '<span class="ping unknown">—</span>';
+        
+        if (ping) {
+          if (ping.success) {
+            const cls = ping.latency < 100 ? 'good' : ping.latency < 300 ? 'medium' : 'bad';
+            pingHtml = \`<span class="ping \${cls}">\${ping.latency}ms</span>\`;
+          } else {
+            pingHtml = '<span class="ping bad">✗</span>';
+          }
+        }
+        
+        return \`
+          <div class="server-item \${isActive ? 'active' : ''}" onclick="selectServer(\${server.id})">
+            <div class="server-info">
+              <div class="server-name">\${server.name}</div>
+              <div class="server-address">\${server.address}:\${server.port}</div>
+            </div>
+            <div class="server-badges">
+              \${server.extra ? '<span class="badge badge-extra">⭐ Extra</span>' : '<span class="badge badge-tls">TLS</span>'}
+              \${pingHtml}
+            </div>
+          </div>
+        \`;
+      }).join('');
+    }
+    
+    // Фильтрация серверов
+    function filterServers() {
+      const filter = document.getElementById('searchInput').value;
+      renderServers(filter);
+    }
+    
+    // Выбор сервера
+    async function selectServer(id) {
+      const server = servers.find(s => s.id === id);
+      if (!server) return;
+      
+      if (!confirm(\`Переключиться на \${server.name}?\`)) return;
+      
+      showLoading(true);
+      try {
+        const res = await fetch('/api/switch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id })
+        });
+        const data = await res.json();
+        
+        if (data.success) {
+          showMessage(\`Переключено на \${server.name}\`, 'success');
+          await refreshStatus();
+          renderServers(document.getElementById('searchInput').value);
+        } else {
+          showMessage(data.error || 'Ошибка переключения', 'error');
+        }
+      } catch (e) {
+        showMessage('Ошибка соединения', 'error');
+      }
+      showLoading(false);
+    }
+    
+    // Пинг одного сервера
+    async function pingServer(address, port) {
+      try {
+        const res = await fetch(\`/api/ping?host=\${address}&port=\${port}\`);
+        return await res.json();
+      } catch (e) {
+        return { success: false };
+      }
+    }
+    
+    // Пинг всех серверов
+    async function pingAllServers() {
+      showMessage('Пингуем серверы...', 'success');
+      
+      for (const server of servers) {
+        const result = await pingServer(server.address, server.port);
+        const key = server.address + ':' + server.port + ':' + (server.sni || '');
+        pings[key] = result;
+        renderServers(document.getElementById('searchInput').value);
+      }
+      
+      showMessage('Пинг завершён', 'success');
+    }
+    
+    // Обновление статуса
+    async function refreshStatus() {
+      try {
+        const res = await fetch('/api/status');
+        const data = await res.json();
+        
+        const dot = document.getElementById('statusDot');
+        const text = document.getElementById('statusText');
+        const current = document.getElementById('currentServer');
+        
+        if (data.running) {
+          dot.className = 'status-dot online';
+          text.textContent = 'XKeen работает';
+        } else {
+          dot.className = 'status-dot';
+          text.textContent = 'XKeen остановлен';
+        }
+        
+        if (data.current) {
+          currentAddress = data.current.address;
+          currentSni = data.current.sni || null;
+          currentShortId = data.current.shortId || null;
+          const serverName = data.current.sni ? \`\${data.current.sni}\` : data.current.address;
+          current.textContent = \`\${serverName}:\${data.current.port} \${data.current.isReality ? '⭐' : ''}\`;
+        } else {
+          currentAddress = null;
+          currentSni = null;
+          currentShortId = null;
+          current.textContent = 'Не настроен';
+        }
+        
+        renderServers(document.getElementById('searchInput').value);
+      } catch (e) {
+        document.getElementById('statusText').textContent = 'Ошибка';
+      }
+    }
+    
+    // Показать сообщение
+    function showMessage(text, type) {
+      const el = document.getElementById('message');
+      el.textContent = text;
+      el.className = 'message ' + type;
+      setTimeout(() => { el.className = 'message'; }, 5000);
+    }
+    
+    // Показать/скрыть загрузку
+    function showLoading(show) {
+      // Простая реализация - можно улучшить
+    }
+    
+    // Запуск
+    init();
+  </script>
+</body>
+</html>`;
+
+// ============ HTTP СЕРВЕР ============
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const path = url.pathname;
+
+  // CORS
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  // Роутинг
+  try {
+    if (path === "/" || path === "/index.html") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(HTML);
+    } else if (path === "/api/settings" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(getSettings()));
+    } else if (path === "/api/settings" && req.method === "POST") {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const data = JSON.parse(body);
+        const settings = getSettings();
+        settings.subscriptionUrl = data.subscriptionUrl || "";
+        saveSettings(settings);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ success: true }));
+      });
+    } else if (path === "/api/servers" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(getServers()));
+    } else if (path === "/api/fetch" && req.method === "POST") {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", async () => {
+        try {
+          const data = JSON.parse(body);
+          const servers = await fetchServersFromUrl(data.url);
+          saveServers(servers);
+
+          // Сохраняем URL в настройки
+          const settings = getSettings();
+          settings.subscriptionUrl = data.url;
+          saveSettings(settings);
+
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ success: true, servers }));
+        } catch (e) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ success: false, error: e.message }));
+        }
+      });
+    } else if (path === "/api/switch" && req.method === "POST") {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const data = JSON.parse(body);
+        const servers = getServers();
+        const server = servers.find((s) => s.id === data.id);
+
+        if (!server) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({ success: false, error: "Сервер не найден" })
+          );
+          return;
+        }
+
+        const result = applyServer(server);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(result));
+      });
+    } else if (path === "/api/ping" && req.method === "GET") {
+      const host = url.searchParams.get("host");
+      const port = parseInt(url.searchParams.get("port")) || 443;
+
+      const result = await pingServer(host, port);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(result));
+    } else if (path === "/api/status" && req.method === "GET") {
+      const status = getXkeenStatus();
+      const current = getCurrentServer();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ...status, current }));
+    } else {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Not found" }));
+    }
+  } catch (e) {
+    res.writeHead(500, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: e.message }));
+  }
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`\n🌍 VPN Switcher Web UI`);
+  console.log(`   http://192.168.1.1:${PORT}`);
+  console.log(`   http://localhost:${PORT}\n`);
+});

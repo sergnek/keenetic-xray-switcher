@@ -1,0 +1,422 @@
+#!/usr/bin/env node
+
+const readline = require('readline');
+const fs = require('fs');
+const { execSync } = require('child_process');
+const https = require('https');
+const http = require('http');
+
+// Пути к файлам
+const SERVERS_FILE = '/opt/etc/xray/servers.json';
+const CONFIG_FILE = '/opt/etc/xray/configs/04_outbounds.json';
+
+// URL подписки BlancVPN
+const SUBSCRIPTION_URL = "";
+
+// ============ ПАРСИНГ VLESS URL ============
+
+function parseVlessUrl(url) {
+  try {
+    // vless://uuid@host:port?params#name
+    const match = url.match(/^vless:\/\/([^@]+)@([^:]+):(\d+)\?(.+)#(.+)$/);
+    if (!match) return null;
+
+    const [, uuid, host, port, paramsStr, name] = match;
+    const params = new URLSearchParams(paramsStr);
+
+    const server = {
+      name: decodeURIComponent(name),
+      address: host,
+      port: parseInt(port),
+      uuid: uuid,
+      security: params.get('security') || 'tls',
+      type: params.get('type') || 'tcp',
+      alpn: params.get('alpn') || '',
+      extra: params.get('security') === 'reality'
+    };
+
+    // Reality параметры
+    if (server.security === 'reality') {
+      server.sni = params.get('sni') || '';
+      server.pbk = params.get('pbk') || '';
+      server.sid = params.get('sid') || '';
+      server.flow = params.get('flow') || '';
+      server.fp = params.get('fp') || 'chrome';
+    }
+
+    return server;
+  } catch (e) {
+    return null;
+  }
+}
+
+// ============ ЗАГРУЗКА СЕРВЕРОВ ============
+
+async function fetchServers(subscriptionUrl) {
+  return new Promise((resolve, reject) => {
+    const protocol = subscriptionUrl.startsWith('https') ? https : http;
+    
+    protocol.get(subscriptionUrl, (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => {
+        try {
+          // Декодируем base64
+          const decoded = Buffer.from(data, 'base64').toString('utf-8');
+          const lines = decoded.split('\n').filter(line => line.startsWith('vless://'));
+          
+          const servers = lines
+            .map(parseVlessUrl)
+            .filter(s => s !== null)
+            .map((s, index) => ({ ...s, id: index + 1 }));
+
+          resolve(servers);
+        } catch (e) {
+          reject(new Error('Ошибка парсинга: ' + e.message));
+        }
+      });
+    }).on('error', reject);
+  });
+}
+
+// ============ ГЕНЕРАЦИЯ КОНФИГА ============
+
+function generateConfig(server) {
+  const outbound = {
+    tag: 'vless-reality',
+    protocol: 'vless',
+    settings: {
+      vnext: [{
+        address: server.address,
+        port: server.port,
+        users: [{
+          id: server.uuid,
+          encryption: 'none',
+          flow: server.extra ? 'xtls-rprx-vision' : ''
+        }]
+      }]
+    },
+    streamSettings: {
+      network: server.type || 'tcp'
+    }
+  };
+
+  // Убираем пустой flow для TLS серверов
+  if (!server.extra) {
+    delete outbound.settings.vnext[0].users[0].flow;
+  }
+
+  if (server.extra && server.security === 'reality') {
+    // Reality конфиг
+    outbound.streamSettings.security = 'reality';
+    outbound.streamSettings.realitySettings = {
+      fingerprint: server.fp || 'chrome',
+      serverName: server.sni,
+      publicKey: server.pbk,
+      shortId: server.sid
+    };
+  } else {
+    // TLS конфиг
+    outbound.streamSettings.security = 'tls';
+    outbound.streamSettings.tlsSettings = {
+      serverName: server.address,
+      allowInsecure: false
+    };
+    if (server.alpn) {
+      outbound.streamSettings.tlsSettings.alpn = [server.alpn];
+    }
+  }
+
+  return {
+    outbounds: [
+      outbound,
+      {
+        tag: 'direct',
+        protocol: 'freedom',
+        settings: {}
+      },
+      {
+        tag: 'block',
+        protocol: 'blackhole',
+        settings: {
+          response: { type: 'http' }
+        }
+      }
+    ]
+  };
+}
+
+// ============ КОМАНДЫ ============
+
+async function commandFetch(url) {
+  console.log('\n📡 Загрузка серверов...\n');
+  
+  try {
+    const servers = await fetchServers(url);
+    
+    // Создаём директорию если нужно
+    const dir = require('path').dirname(SERVERS_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    
+    // Сохраняем в файл
+    fs.writeFileSync(SERVERS_FILE, JSON.stringify(servers, null, 2));
+    
+    console.log(`✅ Загружено ${servers.length} серверов\n`);
+    
+    const extra = servers.filter(s => s.extra);
+    const tls = servers.filter(s => !s.extra);
+    
+    console.log(`   ⭐ Extra (Reality): ${extra.length}`);
+    console.log(`   🔒 TLS: ${tls.length}`);
+    console.log(`\n💾 Сохранено в: ${SERVERS_FILE}\n`);
+    
+  } catch (e) {
+    console.error('❌ Ошибка:', e.message);
+    process.exit(1);
+  }
+}
+
+async function commandSwitch() {
+  // Проверяем наличие файла серверов
+  if (!fs.existsSync(SERVERS_FILE)) {
+    console.error('\n❌ Файл серверов не найден!');
+    console.error('   Сначала выполните: vpn fetch <subscription_url>\n');
+    process.exit(1);
+  }
+
+  const servers = JSON.parse(fs.readFileSync(SERVERS_FILE, 'utf-8'));
+  
+  if (servers.length === 0) {
+    console.error('\n❌ Список серверов пуст!\n');
+    process.exit(1);
+  }
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout
+  });
+
+  let filteredServers = servers;
+  let currentFilter = '';
+
+  const displayServers = (filter = '') => {
+    console.clear();
+    console.log('╔══════════════════════════════════════════════════════════════╗');
+    console.log('║           🌍 VPN Server Switcher для Keenetic                ║');
+    console.log('╚══════════════════════════════════════════════════════════════╝\n');
+
+    if (filter) {
+      console.log(`🔍 Фильтр: "${filter}"\n`);
+    }
+
+    filteredServers = servers.filter(s => {
+      if (!filter) return true;
+      const search = filter.toLowerCase();
+      return s.name.toLowerCase().includes(search) ||
+             (s.address && s.address.toLowerCase().includes(search));
+    });
+
+    if (filteredServers.length === 0) {
+      console.log('   Ничего не найдено\n');
+      return;
+    }
+
+    // Сначала Extra, потом остальные
+    const sorted = [
+      ...filteredServers.filter(s => s.extra),
+      ...filteredServers.filter(s => !s.extra)
+    ];
+    filteredServers = sorted;
+
+    filteredServers.forEach((server, idx) => {
+      const extraMark = server.extra ? ' ⭐' : '';
+      console.log(`  ${idx + 1}. ${server.name}${extraMark}`);
+    });
+
+    console.log('\n─────────────────────────────────────────────────────────────────');
+    console.log('Введите номер сервера или текст для поиска. "q" для выхода.\n');
+  };
+
+  displayServers();
+
+  const askQuestion = () => {
+    rl.question('> ', (answer) => {
+      answer = answer.trim();
+
+      if (answer.toLowerCase() === 'q' || answer.toLowerCase() === 'quit') {
+        console.log('\n👋 Выход\n');
+        rl.close();
+        return;
+      }
+
+      // Если это число - выбираем сервер
+      const num = parseInt(answer);
+      if (!isNaN(num) && num >= 1 && num <= filteredServers.length) {
+        selectServer(filteredServers[num - 1]);
+        rl.close();
+        return;
+      }
+
+      // Иначе это фильтр
+      currentFilter = answer;
+      displayServers(answer);
+      askQuestion();
+    });
+  };
+
+  askQuestion();
+}
+
+function selectServer(server) {
+  console.log(`\n🔄 Переключение на: ${server.name}\n`);
+
+  try {
+    // Генерируем конфиг
+    const config = generateConfig(server);
+    
+    // Сохраняем конфиг
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+    console.log('✅ Конфиг сохранён');
+
+    // Перезапускаем xkeen
+    console.log('🔄 Перезапуск XKeen...\n');
+    try {
+      execSync('xkeen -restart', { stdio: 'inherit' });
+      console.log('\n✅ Готово! VPN переключен на:', server.name, '\n');
+    } catch (e) {
+      console.log('\n⚠️  Конфиг сохранён, но не удалось перезапустить XKeen');
+      console.log('   Выполните вручную: xkeen -restart\n');
+    }
+
+  } catch (e) {
+    console.error('❌ Ошибка:', e.message);
+    process.exit(1);
+  }
+}
+
+function commandList() {
+  if (!fs.existsSync(SERVERS_FILE)) {
+    console.error('\n❌ Файл серверов не найден!');
+    console.error('   Сначала выполните: vpn fetch <subscription_url>\n');
+    process.exit(1);
+  }
+
+  const servers = JSON.parse(fs.readFileSync(SERVERS_FILE, 'utf-8'));
+  
+  console.log('\n📋 Сохранённые серверы:\n');
+  
+  const extra = servers.filter(s => s.extra);
+  const tls = servers.filter(s => !s.extra);
+
+  if (extra.length > 0) {
+    console.log('⭐ Extra (Reality) - рекомендуемые:\n');
+    extra.forEach((s, i) => console.log(`   ${i + 1}. ${s.name}`));
+    console.log('');
+  }
+
+  if (tls.length > 0) {
+    console.log('🔒 TLS серверы:\n');
+    tls.forEach((s, i) => console.log(`   ${extra.length + i + 1}. ${s.name}`));
+    console.log('');
+  }
+
+  console.log(`Всего: ${servers.length} серверов\n`);
+}
+
+function commandCurrent() {
+  if (!fs.existsSync(CONFIG_FILE)) {
+    console.log('\n❌ Конфиг не найден\n');
+    return;
+  }
+
+  try {
+    const config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
+    const outbound = config.outbounds.find(o => o.tag === 'vless-reality');
+    
+    if (outbound && outbound.settings.vnext) {
+      const vnext = outbound.settings.vnext[0];
+      console.log('\n📍 Текущий сервер:\n');
+      console.log(`   Адрес: ${vnext.address}:${vnext.port}`);
+      
+      if (outbound.streamSettings.realitySettings) {
+        console.log(`   Тип: Reality (Extra) ⭐`);
+        console.log(`   SNI: ${outbound.streamSettings.realitySettings.serverName}`);
+      } else {
+        console.log(`   Тип: TLS`);
+      }
+      console.log('');
+    }
+  } catch (e) {
+    console.error('❌ Ошибка чтения конфига:', e.message);
+  }
+}
+
+function showHelp() {
+  console.log(`
+╔══════════════════════════════════════════════════════════════╗
+║           🌍 VPN Server Switcher для Keenetic                ║
+╚══════════════════════════════════════════════════════════════╝
+
+Использование:
+  vpn <команда> [опции]
+
+Команды:
+  fetch          Загрузить/обновить список серверов из подписки
+  switch         Интерактивный выбор сервера с поиском
+  list           Показать все сохранённые серверы  
+  current        Показать текущий активный сервер
+  help           Показать эту справку
+
+Примеры:
+  vpn fetch
+  vpn switch
+  vpn list
+  vpn current
+
+Файлы:
+  Серверы: ${SERVERS_FILE}
+  Конфиг:  ${CONFIG_FILE}
+`);
+}
+
+// ============ MAIN ============
+
+const args = process.argv.slice(2);
+const command = args[0];
+
+switch (command) {
+  case 'fetch':
+    const fetchUrl = args[1] || SUBSCRIPTION_URL;
+    commandFetch(fetchUrl);
+    break;
+    
+  case 'switch':
+  case 's':
+    commandSwitch();
+    break;
+    
+  case 'list':
+  case 'ls':
+    commandList();
+    break;
+    
+  case 'current':
+  case 'c':
+    commandCurrent();
+    break;
+    
+  case 'help':
+  case '-h':
+  case '--help':
+    showHelp();
+    break;
+    
+  default:
+    if (command) {
+      console.error(`\n❌ Неизвестная команда: ${command}\n`);
+    }
+    showHelp();
+    break;
+}
